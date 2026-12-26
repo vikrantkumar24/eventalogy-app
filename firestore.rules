@@ -1,0 +1,334 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── HELPER FUNCTIONS ───────────────────────────────────────────────────
+
+    function isAuthenticated() {
+      // Guest / anonymous sessions are not accepted anywhere in the platform.
+      return request.auth != null
+        && (!('firebase' in request.auth.token)
+          || request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && ('role' in request.auth.token) && request.auth.token.role == 'admin';
+    }
+ 
+    function isVendor() {
+      return isAuthenticated() && ('role' in request.auth.token) && request.auth.token.role == 'vendor';
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function notModifying(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ── MASTER DATA ────────────────────────────────────────────────────────
+
+    // users/{userId}
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isAuthenticated()
+        && request.auth.uid == userId
+        && request.resource.data.role == 'user';
+      allow update: if isAdmin()
+        || (isOwner(userId) && notModifying(['role', 'uid', 'vendorId']));
+      allow delete: if isAdmin();
+    }
+
+    // venues/{venueId} — public read for active/verified, admin CRUD
+    match /venues/{venueId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // vendors/{vendorId}
+    match /vendors/{vendorId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() 
+        || (isAuthenticated() 
+            && request.resource.data.userId == request.auth.uid 
+            && request.resource.data.status == 'pending'
+            && request.resource.data.verified == false);
+      allow update: if isAdmin()
+        || (isVendor()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == request.auth.uid
+          && notModifying(['verified', 'rating', 'status', 'userId', 'payoutStatus']));
+      allow delete: if isAdmin();
+    }
+
+    // services/{serviceId}
+    match /services/{serviceId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // packages/{packageId}
+    match /packages/{packageId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // categories/{categoryId}
+    match /categories/{categoryId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // eventTypes/{eventTypeId}
+    match /eventTypes/{eventTypeId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // locations/{locationId}
+    match /locations/{locationId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // venueTypes/{venueTypeId}
+    match /venueTypes/{venueTypeId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ── TRANSACTION DATA ───────────────────────────────────────────────────
+
+    // events/{eventId}
+    match /events/{eventId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && (resource.data.customerId == request.auth.uid || resource.data.userId == request.auth.uid));
+      allow create: if isAuthenticated()
+        && (request.resource.data.customerId == request.auth.uid || request.resource.data.userId == request.auth.uid);
+      allow update: if isAdmin()
+        || (isAuthenticated()
+            && (resource.data.customerId == request.auth.uid || resource.data.userId == request.auth.uid)
+            && notModifying(['customerId', 'userId', 'paymentStatus', 'technicalReviewStatus', 'technicalReviews', 'artifacts']));
+      allow delete: if isAdmin();
+    }
+
+    // enquiries/{enquiryId}
+    match /enquiries/{enquiryId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.customerId == request.auth.uid)
+        || (isVendor() && resource.data.vendorId != null
+            && exists(/databases/$(database)/documents/vendors/$(resource.data.vendorId))
+            && get(/databases/$(database)/documents/vendors/$(resource.data.vendorId)).data.userId == request.auth.uid);
+      // Enquiries are created ONLY by the backend Admin SDK after the single
+      // admin approval of an AI plan. Clients cannot write enquiries directly.
+      allow create: if isAdmin();
+      allow update: if isAdmin()
+        || ((isAuthenticated() && resource.data.customerId == request.auth.uid
+            || (isVendor() && resource.data.vendorId != null
+                && exists(/databases/$(database)/documents/vendors/$(resource.data.vendorId))
+                && get(/databases/$(database)/documents/vendors/$(resource.data.vendorId)).data.userId == request.auth.uid))
+            && notModifying(['customerId', 'vendorId', 'createdAt']));
+      allow delete: if isAdmin();
+    }
+
+    // bookings/{bookingId} — Backend Admin SDK only for creation/mutation
+    match /bookings/{bookingId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.customerId == request.auth.uid)
+        || (isVendor() && resource.data.vendorId != null
+            && exists(/databases/$(database)/documents/vendors/$(resource.data.vendorId))
+            && get(/databases/$(database)/documents/vendors/$(resource.data.vendorId)).data.userId == request.auth.uid);
+      allow create: if false; // Backend Admin SDK only (via Quotation/RFQ acceptance)
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // allocations/{allocationId}
+    match /allocations/{allocationId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.assignedBy == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // payments/{paymentId}
+    match /payments/{paymentId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false; // Backend Admin SDK only
+    }
+
+    // settlements/{settlementId} — controlled settlement ledger
+    match /settlements/{settlementId} {
+      allow read: if isAdmin()
+        || (isVendor() && resource.data.vendorId != null
+            && exists(/databases/$(database)/documents/vendors/$(resource.data.vendorId))
+            && get(/databases/$(database)/documents/vendors/$(resource.data.vendorId)).data.userId == request.auth.uid);
+      allow create, update, delete: if false; // Backend Admin SDK only
+    }
+
+    // quotations/{quotationId} — vendor quotations for customer enquiries
+    match /quotations/{quotationId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.customerId == request.auth.uid)
+        || (isVendor() && resource.data.vendorId != null
+            && exists(/databases/$(database)/documents/vendors/$(resource.data.vendorId))
+            && get(/databases/$(database)/documents/vendors/$(resource.data.vendorId)).data.userId == request.auth.uid);
+      allow create, update, delete: if false; // Backend Admin SDK only via authenticated API
+    }
+
+    // reviews/{reviewId}
+    match /reviews/{reviewId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && request.resource.data.customerId == request.auth.uid;
+      allow update: if isAdmin()
+        || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+
+    // ── GOVERNANCE & RFQ DATA ──────────────────────────────────────────────
+
+    // rfqs/{rfqId}
+    match /rfqs/{rfqId} {
+      allow read: if isAdmin() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthenticated() && (isAdmin() || request.resource.data.customerId == request.auth.uid);
+      allow update: if isAdmin()
+        || (isAuthenticated() && resource.data.customerId == request.auth.uid && notModifying(['customerId', 'createdAt']));
+      allow delete: if isAdmin();
+    }
+
+    // disputes/{disputeId} — customer or vendor dispute arbitration
+    match /disputes/{disputeId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && (resource.data.customerId == request.auth.uid || resource.data.vendorUserId == request.auth.uid));
+      allow create: if isAuthenticated()
+        && (request.resource.data.customerId == request.auth.uid || request.resource.data.vendorUserId == request.auth.uid);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ── SYSTEM DATA ────────────────────────────────────────────────────────
+
+    // notifications/{notificationId} — users see only their own
+    match /notifications/{notificationId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create: if isAdmin();
+      allow update: if isAdmin()
+        || (isAuthenticated()
+            && resource.data.userId == request.auth.uid
+            && notModifying(['userId', 'type', 'title', 'message', 'createdAt']));
+      allow delete: if isAdmin();
+    }
+
+    // audit_logs/{logId} — admin read-only, no user manipulation
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false; // Audit logs are immutable
+    }
+
+    // settings/{settingId} — admin only
+    match /settings/{settingId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ── AGENT WORKFLOWS & CHECKPOINTS ──────────────────────────────────────────
+    // Internal orchestrator state stores — read-only for workflow owner / admin, mutations restricted to Admin SDK
+    match /agent_workflows/{workflowId} {
+      allow read: if isAdmin()
+        || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow write: if false; // Backend Admin SDK only
+    }
+
+    match /agent_checkpoints/{checkpointId} {
+      allow read, write: if false; // Backend Admin SDK only
+    }
+
+    match /_agent_checkpoints/{checkpointId} {
+      allow read, write: if false; // Backend Admin SDK only
+    }
+
+    match /agent_checkpoint_writes/{writeId} {
+      allow read, write: if false; // Backend Admin SDK only
+    }
+
+    // ── WHATSAPP INTEGRATION ────────────────────────────────────────────────────
+
+    // whatsapp_identities/{waId}
+    // Backend-only: all mutations happen via Firebase Admin SDK in the backend.
+    // Clients (Flutter) cannot read or write identity mapping directly.
+    // Admin can inspect for debugging but cannot write (prevents UI-based manipulation).
+    match /whatsapp_identities/{waId} {
+      allow read: if isAdmin();
+      allow write: if false; // Backend Admin SDK only
+    }
+
+    // whatsapp_processed_messages/{messageId}
+    // Deduplication store — backend-only, no client access.
+    match /whatsapp_processed_messages/{messageId} {
+      allow read, write: if false; // Backend Admin SDK only
+    }
+
+    // ── INSTAGRAM INTEGRATION ───────────────────────────────────────────────────
+
+    // instagram_identities/{igId}
+    match /instagram_identities/{igId} {
+      allow read: if isAdmin();
+      allow write: if false; // Backend Admin SDK only
+    }
+
+    // instagram_processed_messages/{messageId}
+    match /instagram_processed_messages/{messageId} {
+      allow read, write: if false; // Backend Admin SDK only
+    }
+
+    // ── BACKEND-ONLY INTERNAL COLLECTIONS ─────────────────────────────────────
+    match /agent_logs/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /agent_tasks/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /ai_plans/{docId} { allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid); allow write: if false; }
+    match /ai_recommendations/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /cancellation_requests/{docId} { allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid); allow write: if false; }
+    match /channel_conversations/{docId} { allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid); allow write: if false; }
+    match /channel_processed_messages/{docId} { allow read, write: if false; }
+    match /channel_rate_limits/{docId} { allow read, write: if false; }
+    match /live_operations_sessions/{docId} { allow read, write: if false; }
+    match /channel_identities/{docId} { allow read, write: if false; }
+    match /channel_link_tokens/{docId} { allow read, write: if false; }
+    match /connector_keys/{docId} { allow read, write: if false; }
+    match /engineering_reviewers/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /financial_settlements/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /production_knowledge_units/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /reservations/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_probes/{docId} { allow read, write: if false; }
+    match /user_channel_identities/{docId} { allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid); allow write: if false; }
+    match /vendor_availability/{docId} { allow read: if isAuthenticated(); allow write: if false; }
+    match /vendor_rfqs/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /rfq_batches/{docId} { allow read: if isAdmin(); allow write: if false; }
+
+    // Equipment & space planning collections — all reads/writes go through backend APIs.
+    match /equipment_items/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /equipment_kits/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /event_designs/{docId} { allow read, write: if false; }
+    match /event_design_revisions/{docId} { allow read, write: if false; }
+    match /event_design_feedback/{docId} { allow read, write: if false; }
+    match /event_design_evaluation_runs/{docId} { allow read, write: if false; }
+    match /event_design_shares/{docId} { allow read, write: if false; }
+    match /event_design_comments/{docId} { allow read, write: if false; }
+    match /agent_jobs/{docId} { allow read, write: if false; }
+    match /device_tokens/{docId} { allow read, write: if false; }
+    // Plan approval gate and shortlist are backend-API only.
+    match /plan_approvals/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /user_shortlists/{docId} { allow read, write: if false; }
+    match /analytics_events/{docId} { allow read, write: if false; }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
